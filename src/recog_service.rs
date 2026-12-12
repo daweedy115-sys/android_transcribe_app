@@ -57,6 +57,14 @@ const ERROR_AUDIO: i32 = 3;
 const ERROR_SERVER: i32 = 4;
 const ERROR_NO_MATCH: i32 = 7;
 
+// --- Segmented sessions (RecognizerIntent.EXTRA_SEGMENTED_SESSION) -----------
+/// Pause after speech that closes one segment of a segmented session. Callers
+/// such as Layla's voice chat keep one session open and expect a transcript
+/// for every utterance, so each pause delivers `onSegmentResults` right away.
+const SEGMENT_SILENCE_MS: u64 = 700;
+/// Most audio one segment may buffer before it is transcribed anyway.
+const MAX_SEGMENT_SAMPLES: usize = (MAX_SESSION_MS as usize / 1000) * 16000;
+
 /// State shared between the audio callback, the endpoint-monitor thread and the
 /// finaliser. Deliberately does NOT hold the cpal stream, to avoid an Arc cycle
 /// (the stream's callback holds an `Arc<Endpoint>`).
@@ -70,6 +78,16 @@ struct Endpoint {
     /// A caller streaming its own audio owns the endpoint: the session runs until the audio is
     /// closed or `stopListening` arrives, so trailing-silence auto-stop must not cut it short.
     caller_endpointed: bool,
+    /// Deliver per-utterance `onSegmentResults` and finish with
+    /// `onEndOfSegmentedSession` instead of a single `onResults`.
+    segmented: bool,
+    /// Speech arrived since the last delivered segment.
+    segment_voiced: AtomicBool,
+    /// At least one segment transcript was delivered in this session.
+    delivered_segment: AtomicBool,
+    /// Held while a segment is transcribed and delivered, so the final
+    /// segment and `onEndOfSegmentedSession` always come after it.
+    delivery: Mutex<()>,
     jvm: Arc<jni::JavaVM>,
     target: GlobalRef,
 }
@@ -93,6 +111,17 @@ fn call_rms(env: &mut JNIEnv, obj: &JObject, rms_db: f32) {
 
 fn call_error(env: &mut JNIEnv, obj: &JObject, code: i32) {
     let _ = env.call_method(obj, "onError", "(I)V", &[code.into()]);
+}
+
+fn call_segment_results(env: &mut JNIEnv, obj: &JObject, text: &str) {
+    if let Ok(jtxt) = env.new_string(text) {
+        let _ = env.call_method(
+            obj,
+            "onSegmentResults",
+            "(Ljava/lang/String;)V",
+            &[(&jtxt).into()],
+        );
+    }
 }
 
 fn call_results(env: &mut JNIEnv, obj: &JObject, text: &str) {
@@ -151,7 +180,7 @@ pub unsafe extern "system" fn Java_dev_notune_transcribe_VoiceRecognitionService
         Err(_) => return,
     };
 
-    let (shared, stream_holder) = match begin_session(&jvm, target, false) {
+    let (shared, stream_holder) = match begin_session(&jvm, target, false, false) {
         Some(session) => session,
         None => return,
     };
@@ -217,7 +246,9 @@ pub unsafe extern "system" fn Java_dev_notune_transcribe_VoiceRecognitionService
     sample_rate: jint,
     channel_count: jint,
     encoding: jint,
+    segmented: jni::sys::jboolean,
 ) {
+    let segmented = segmented != 0;
     let jvm = match env.get_java_vm() {
         Ok(vm) => Arc::new(vm),
         Err(_) => return,
@@ -244,7 +275,7 @@ pub unsafe extern "system" fn Java_dev_notune_transcribe_VoiceRecognitionService
         }
     };
 
-    let (shared, stream_holder) = match begin_session(&jvm, target, true) {
+    let (shared, stream_holder) = match begin_session(&jvm, target, true, segmented) {
         Some(session) => session,
         None => {
             drop(File::from_raw_fd(fd));
@@ -311,6 +342,7 @@ fn begin_session(
     jvm: &Arc<jni::JavaVM>,
     target: GlobalRef,
     caller_endpointed: bool,
+    segmented: bool,
 ) -> Option<(Arc<Endpoint>, Arc<Mutex<Option<SendStream>>>)> {
     // Tear down any session that is still around (e.g. the keyboard called
     // startListening twice without cancel) so its monitor/finaliser can never
@@ -333,6 +365,10 @@ fn begin_session(
         cancelled: AtomicBool::new(false),
         started_at: now,
         caller_endpointed,
+        segmented,
+        segment_voiced: AtomicBool::new(false),
+        delivered_segment: AtomicBool::new(false),
+        delivery: Mutex::new(()),
         jvm: jvm.clone(),
         target,
     });
@@ -663,7 +699,15 @@ fn audio_callback(shared: &Arc<Endpoint>, data: &[f32]) {
     let level = (rms * 6.0).clamp(0.0, 1.0);
 
     // First detected speech -> notify beginningOfSpeech exactly once.
-    if shared.endpointer.lock().unwrap().push(data) {
+    let (started_now, voiced) = {
+        let mut ep = shared.endpointer.lock().unwrap();
+        let started_now = ep.push(data);
+        (started_now, ep.speech_started() && ep.silence_ms() < 300)
+    };
+    if voiced {
+        shared.segment_voiced.store(true, Ordering::SeqCst);
+    }
+    if started_now {
         if let Ok(mut env) = shared.jvm.attach_current_thread() {
             call_void(&mut env, shared.target.as_obj(), "onBeginningOfSpeech");
         }
@@ -696,6 +740,18 @@ fn endpoint_monitor(shared: Arc<Endpoint>, stream: Arc<Mutex<Option<SendStream>>
 
         // A caller streaming its own audio decides when the utterance ends; only the hard cap,
         // which bounds how much audio a session may buffer, still applies to it.
+        if shared.segmented {
+            let buffered = shared.audio_buffer.lock().unwrap().len();
+            let pause = shared.segment_voiced.load(Ordering::SeqCst) && silence_ms >= SEGMENT_SILENCE_MS;
+            if pause || buffered >= MAX_SEGMENT_SAMPLES {
+                shared.segment_voiced.store(false, Ordering::SeqCst);
+                deliver_segment(&shared);
+            }
+            // The caller ends a segmented session by closing the audio or
+            // calling stopListening; there is no overall time limit.
+            continue;
+        }
+
         let done = if shared.caller_endpointed {
             elapsed >= Duration::from_millis(MAX_SESSION_MS)
         } else {
@@ -708,6 +764,40 @@ fn endpoint_monitor(shared: Arc<Endpoint>, stream: Arc<Mutex<Option<SendStream>>
             finalize(shared, stream);
             return;
         }
+    }
+}
+
+/// Transcribes the audio buffered since the last segment and delivers it as
+/// `onSegmentResults`, keeping the session open. Runs on the monitor thread.
+fn deliver_segment(shared: &Arc<Endpoint>) {
+    let _delivery = shared.delivery.lock().unwrap();
+    let buffer = std::mem::take(&mut *shared.audio_buffer.lock().unwrap());
+    if buffer.len() < 3200 {
+        return;
+    }
+    let mut env = match shared.jvm.attach_current_thread() {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let target = shared.target.as_obj();
+    if !engine::is_current() && engine::ensure_loaded(&mut env, target).is_err() {
+        log::error!("segment dropped: engine could not be loaded");
+        return;
+    }
+    let eng_arc = match engine::get_engine() {
+        Some(e) => e,
+        None => return,
+    };
+    match engine::transcribe_speech(&eng_arc, buffer) {
+        Ok(text) if !text.trim().is_empty() => {
+            if shared.cancelled.load(Ordering::SeqCst) {
+                return;
+            }
+            shared.delivered_segment.store(true, Ordering::SeqCst);
+            call_segment_results(&mut env, target, &text);
+        }
+        Ok(_) => {}
+        Err(e) => log::error!("Segment transcription failed: {}", e),
     }
 }
 
@@ -725,6 +815,9 @@ fn finalize(shared: Arc<Endpoint>, stream: Arc<Mutex<Option<SendStream>>>) {
     // Stop the microphone (also drops the audio callback's Arc<Endpoint>).
     *stream.lock().unwrap() = None;
 
+    // Let a segment that is being transcribed right now be delivered first.
+    let _delivery = shared.delivery.lock().unwrap();
+
     let buffer = shared.audio_buffer.lock().unwrap().clone();
     let speech = shared.endpointer.lock().unwrap().speech_started();
 
@@ -740,6 +833,11 @@ fn finalize(shared: Arc<Endpoint>, stream: Arc<Mutex<Option<SendStream>>>) {
 
     // ~0.2s minimum of audio to bother transcribing.
     if buffer.len() < 3200 {
+        if shared.segmented && shared.delivered_segment.load(Ordering::SeqCst) {
+            call_void(&mut env, target, "onEndOfSegmentedSession");
+            clear_session(&shared);
+            return;
+        }
         call_error(&mut env, target, ERROR_NO_MATCH);
         clear_session(&shared);
         return;
@@ -759,6 +857,24 @@ fn finalize(shared: Arc<Endpoint>, stream: Arc<Mutex<Option<SendStream>>>) {
             // The client may have cancelled (and started a new session)
             // while this ran; its result must not be delivered anymore.
             if shared.cancelled.load(Ordering::SeqCst) {
+                clear_session(&shared);
+                return;
+            }
+            if shared.segmented {
+                match res {
+                    Ok(text) if !text.trim().is_empty() => {
+                        call_segment_results(&mut env, target, &text);
+                        call_void(&mut env, target, "onEndOfSegmentedSession");
+                    }
+                    Ok(_) if shared.delivered_segment.load(Ordering::SeqCst) => {
+                        call_void(&mut env, target, "onEndOfSegmentedSession");
+                    }
+                    Ok(_) => call_error(&mut env, target, ERROR_NO_MATCH),
+                    Err(e) => {
+                        log::error!("Transcription failed: {}", e);
+                        call_error(&mut env, target, ERROR_SERVER);
+                    }
+                }
                 clear_session(&shared);
                 return;
             }

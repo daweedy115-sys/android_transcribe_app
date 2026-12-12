@@ -144,7 +144,8 @@ public class VoiceRecognitionService extends RecognitionService {
                             RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1),
                     recognizerIntent.getIntExtra(
                             RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING,
-                            AudioFormat.ENCODING_PCM_16BIT));
+                            AudioFormat.ENCODING_PCM_16BIT),
+                    isSegmentedSession(recognizerIntent));
         } catch (Throwable t) {
             Log.e(TAG, "startListeningFromAudioSource failed", t);
             session.onError(SpeechRecognizer.ERROR_CLIENT);
@@ -320,16 +321,11 @@ public class VoiceRecognitionService extends RecognitionService {
 
         public void onResults(String text) {
             post(cb -> {
-                ArrayList<String> hypotheses = new ArrayList<>();
-                hypotheses.add(text);
-                Bundle bundle = new Bundle();
-                bundle.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, hypotheses);
-                // Some clients drop results without a score per hypothesis.
-                bundle.putFloatArray(SpeechRecognizer.CONFIDENCE_SCORES, new float[]{1.0f});
+                Bundle bundle = resultBundle(text);
                 if (partials) {
                     Bundle partial = new Bundle();
                     partial.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION,
-                            new ArrayList<>(hypotheses));
+                            bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION));
                     cb.partialResults(partial);
                 }
                 if (segmented && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -341,8 +337,33 @@ public class VoiceRecognitionService extends RecognitionService {
             }, true);
         }
 
+        /** One utterance of a segmented session; the session stays open. */
+        public void onSegmentResults(String text) {
+            post(cb -> {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+                cb.segmentResults(resultBundle(text));
+            }, false);
+        }
+
+        public void onEndOfSegmentedSession() {
+            post(cb -> {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+                cb.endOfSegmentedSession();
+            }, true);
+        }
+
         public void onError(int errorCode) {
             post(cb -> cb.error(errorCode), true);
+        }
+
+        private Bundle resultBundle(String text) {
+            ArrayList<String> hypotheses = new ArrayList<>();
+            hypotheses.add(text);
+            Bundle bundle = new Bundle();
+            bundle.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, hypotheses);
+            // Some clients drop results without a score per hypothesis.
+            bundle.putFloatArray(SpeechRecognizer.CONFIDENCE_SCORES, new float[]{1.0f});
+            return bundle;
         }
 
         /** Engine loading progress while finishing; UI-less here. */
@@ -356,7 +377,8 @@ public class VoiceRecognitionService extends RecognitionService {
     private native void initNative(VoiceRecognitionService service);
     private native void startListening(Session session);
     private native void startListeningFromAudioSource(
-            Session session, int fd, int sampleRate, int channelCount, int encoding);
+            Session session, int fd, int sampleRate, int channelCount, int encoding,
+            boolean segmented);
     private native void stopListening();
     private native void cancelNative();
     private native void destroyNative();
