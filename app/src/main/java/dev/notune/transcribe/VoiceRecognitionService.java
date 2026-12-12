@@ -64,7 +64,9 @@ public class VoiceRecognitionService extends RecognitionService {
     @Override
     protected void onStartListening(Intent recognizerIntent, Callback callback) {
         if (session != null) session.end();
-        session = new Session(callback);
+        logRequest(recognizerIntent);
+        session = new Session(callback, isSegmentedSession(recognizerIntent),
+                recognizerIntent.getBooleanExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false));
 
         ParcelFileDescriptor callerAudio = callerAudioSource(recognizerIntent);
         if (callerAudio != null) {
@@ -147,6 +149,25 @@ public class VoiceRecognitionService extends RecognitionService {
             Log.e(TAG, "startListeningFromAudioSource failed", t);
             session.onError(SpeechRecognizer.ERROR_CLIENT);
         }
+    }
+
+    private static boolean isSegmentedSession(Intent recognizerIntent) {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && recognizerIntent.hasExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION);
+    }
+
+    /** Logs what the caller asked for, so incompatible requests can be diagnosed from logcat. */
+    private static void logRequest(Intent recognizerIntent) {
+        Bundle extras = recognizerIntent.getExtras();
+        StringBuilder sb = new StringBuilder("startListening extras:");
+        if (extras != null) {
+            for (String key : extras.keySet()) {
+                Object value = extras.get(key);
+                sb.append(' ').append(key).append('=');
+                sb.append(value instanceof ParcelFileDescriptor ? "<fd>" : String.valueOf(value));
+            }
+        }
+        Log.i(TAG, sb.toString());
     }
 
     private static void closeQuietly(ParcelFileDescriptor pfd) {
@@ -240,9 +261,23 @@ public class VoiceRecognitionService extends RecognitionService {
      */
     final class Session {
         private Callback callback;
+        /**
+         * The caller asked for a segmented session (RecognizerIntent.EXTRA_SEGMENTED_SESSION,
+         * API 33+). Such callers listen for onSegmentResults/onEndOfSegmentedSession and do
+         * not expect onResults, so results must be delivered that way.
+         */
+        private final boolean segmented;
+        /**
+         * The caller asked for partial results. The engine transcribes in one pass, so the
+         * final text is also reported as the last partial result before the final callback;
+         * clients that build their input from partials then see the text too.
+         */
+        private final boolean partials;
 
-        Session(Callback callback) {
+        Session(Callback callback, boolean segmented, boolean partials) {
             this.callback = callback;
+            this.segmented = segmented;
+            this.partials = partials;
         }
 
         /** Main thread only. */
@@ -291,7 +326,18 @@ public class VoiceRecognitionService extends RecognitionService {
                 bundle.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, hypotheses);
                 // Some clients drop results without a score per hypothesis.
                 bundle.putFloatArray(SpeechRecognizer.CONFIDENCE_SCORES, new float[]{1.0f});
-                cb.results(bundle);
+                if (partials) {
+                    Bundle partial = new Bundle();
+                    partial.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION,
+                            new ArrayList<>(hypotheses));
+                    cb.partialResults(partial);
+                }
+                if (segmented && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    cb.segmentResults(bundle);
+                    cb.endOfSegmentedSession();
+                } else {
+                    cb.results(bundle);
+                }
             }, true);
         }
 
