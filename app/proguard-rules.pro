@@ -14,6 +14,8 @@
     void onEndOfSpeech();
     void onRmsChanged(float);
     void onResults(java.lang.String);
+    void onSegmentResults(java.lang.String);
+    void onEndOfSegmentedSession();
     void onError(int);
 }
 
