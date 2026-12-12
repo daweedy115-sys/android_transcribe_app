@@ -1,13 +1,17 @@
 package dev.notune.transcribe;
 
+import android.content.ContextParams;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.media.AudioFormat;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
 import android.speech.RecognitionService;
+import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.util.Log;
 
@@ -31,6 +35,8 @@ import java.util.ArrayList;
 public class VoiceRecognitionService extends RecognitionService {
 
     private static final String TAG = "OfflineVoiceInput";
+    /** Rate the model runs at, and the assumed rate when a caller sends audio without saying. */
+    private static final int SAMPLE_RATE_HZ = 16000;
 
     static {
         try {
@@ -60,6 +66,12 @@ public class VoiceRecognitionService extends RecognitionService {
         if (session != null) session.end();
         session = new Session(callback);
 
+        ParcelFileDescriptor callerAudio = callerAudioSource(recognizerIntent);
+        if (callerAudio != null) {
+            startListeningFromCallerAudio(recognizerIntent, callback, callerAudio);
+            return;
+        }
+
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
             Log.w(TAG, "RECORD_AUDIO not granted — open the app to grant it");
@@ -82,6 +94,98 @@ public class VoiceRecognitionService extends RecognitionService {
         } catch (Throwable t) {
             Log.e(TAG, "startListening failed", t);
             session.onError(SpeechRecognizer.ERROR_CLIENT);
+        }
+    }
+
+    /**
+     * Transcribes audio the caller captured itself, read from
+     * {@link RecognizerIntent#EXTRA_AUDIO_SOURCE}, instead of opening the microphone here.
+     * Callers such as Layla record with the microphone they already hold and stream PCM through
+     * a pipe; if this service ignored the descriptor and opened its own microphone, the caller
+     * would never get its audio read and the session would end without a result.
+     *
+     * <p>The caller owns the endpoint on this path: the utterance ends when it closes the
+     * descriptor or calls {@code stopListening}, never on a pause.
+     *
+     * <p>Ported from notune/android_transcribe_app PR #105 (Datawav) onto the Session design.
+     */
+    private void startListeningFromCallerAudio(
+            Intent recognizerIntent, Callback callback, ParcelFileDescriptor callerAudio) {
+        attributeSessionToCaller(callback);
+
+        if (!ModelStore.hasAnyModel(this)) {
+            Log.w(TAG, "No speech model installed — open the app to add one");
+            closeQuietly(callerAudio);
+            session.onError(Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    ? SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
+                    : SpeechRecognizer.ERROR_SERVER);
+            return;
+        }
+
+        int fd;
+        try {
+            fd = callerAudio.detachFd();
+        } catch (Throwable t) {
+            Log.e(TAG, "audio source descriptor unusable", t);
+            closeQuietly(callerAudio);
+            session.onError(SpeechRecognizer.ERROR_AUDIO);
+            return;
+        }
+
+        try {
+            startListeningFromAudioSource(
+                    session,
+                    fd,
+                    recognizerIntent.getIntExtra(
+                            RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, SAMPLE_RATE_HZ),
+                    recognizerIntent.getIntExtra(
+                            RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1),
+                    recognizerIntent.getIntExtra(
+                            RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING,
+                            AudioFormat.ENCODING_PCM_16BIT));
+        } catch (Throwable t) {
+            Log.e(TAG, "startListeningFromAudioSource failed", t);
+            session.onError(SpeechRecognizer.ERROR_CLIENT);
+        }
+    }
+
+    private static void closeQuietly(ParcelFileDescriptor pfd) {
+        try {
+            pfd.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private ParcelFileDescriptor callerAudioSource(Intent recognizerIntent) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                return recognizerIntent.getParcelableExtra(
+                        RecognizerIntent.EXTRA_AUDIO_SOURCE, ParcelFileDescriptor.class);
+            }
+            return recognizerIntent.getParcelableExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE);
+        } catch (Throwable t) {
+            Log.w(TAG, "audio source extra unreadable", t);
+            return null;
+        }
+    }
+
+    /**
+     * Declares that this session's sensitive data is attributed to the caller.
+     *
+     * <p>{@code RecognitionService} treats the creation of a caller attribution context as the
+     * service taking over blame, and skips its own RECORD_AUDIO proxy note for the session. On
+     * this path the caller opened the microphone and the audio arrives as a descriptor it owns.
+     */
+    private void attributeSessionToCaller(Callback callback) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+        try {
+            createContext(
+                    new ContextParams.Builder()
+                            .setNextAttributionSource(callback.getCallingAttributionSource())
+                            .build());
+        } catch (Throwable t) {
+            Log.w(TAG, "caller attribution refused", t);
         }
     }
 
@@ -205,6 +309,8 @@ public class VoiceRecognitionService extends RecognitionService {
 
     private native void initNative(VoiceRecognitionService service);
     private native void startListening(Session session);
+    private native void startListeningFromAudioSource(
+            Session session, int fd, int sampleRate, int channelCount, int encoding);
     private native void stopListening();
     private native void cancelNative();
     private native void destroyNative();
